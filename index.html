@@ -110,6 +110,9 @@ body{ position:fixed; inset:0; touch-action:none; user-select:none; -webkit-user
 .vrow .vplay,.vrow .vdel{ width:44px; padding:0; }
 .names{ display:grid; grid-template-columns:1fr; gap:4px; }
 .names label{ margin:4px 0; }
+
+.vbtns{ display:flex; gap:10px; flex-wrap:wrap; margin:8px 0; }
+.vrow small.site{ color:#3D7E2E; font-size:13px; margin-left:6px; }
 </style>
 </head>
 <body>
@@ -884,7 +887,8 @@ const State = (() => {
     save();
   }
   function reset(){ const keep={names:s.names, timerMin:s.timerMin, music:s.music, volume:s.volume, kidPitch:s.kidPitch, lockMin:s.lockMin, auto:s.auto, fixed:s.fixed};
-    s=Object.assign({}, def, keep); save(); }
+    // меняем тот же объект, а не подменяем его: открытые настройки и игра держат на него ссылку
+    Object.keys(s).forEach(k=>delete s[k]); Object.assign(s, JSON.parse(JSON.stringify(def)), keep); save(); }
   return { get s(){return s;}, save, name, level, recordRound, reset };
 })();
 
@@ -1001,39 +1005,73 @@ const Audio_ = (() => {
   return { init, sfx, startMusic, stopMusic, setMusic, setVolume, say, hush, playBlob, get ctx(){return ctx;} };
 })();
 
-// ===== Записи голоса (IndexedDB, с запасным хранением в памяти) =====
+// ===== Записи голоса =====
+// Порядок поиска фразы: запись на этом устройстве → общий файл voices.json на сайте → синтезатор.
+// Все записи хранятся как WAV 16 кГц моно: такой файл одинаково играет на iPhone, iPad, Mac и Windows.
 const Voices = (() => {
-  const mem = new Map(); let dbp=null;
+  const mem = new Map(); let dbp=null, siteP=null;
   function db(){
     if(dbp) return dbp;
     dbp = new Promise(res=>{ try{ const r=indexedDB.open('zaiki-voices',1); r.onupgradeneeded=()=>r.result.createObjectStore('v'); r.onsuccess=()=>res(r.result); r.onerror=()=>res(null); }catch(e){ res(null); } });
     return dbp;
   }
-  async function get(k){ if(mem.has(k)) return mem.get(k); const d=await db(); if(!d) return null;
-    return new Promise(res=>{ try{ const q=d.transaction('v').objectStore('v').get(k); q.onsuccess=()=>{ if(q.result) mem.set(k,q.result); res(q.result||null); }; q.onerror=()=>res(null);}catch(e){res(null);} }); }
+  function local(k){ if(mem.has(k)) return Promise.resolve(mem.get(k));
+    return db().then(d=>!d?null:new Promise(res=>{ try{ const q=d.transaction('v').objectStore('v').get(k); q.onsuccess=()=>{ if(q.result) mem.set(k,q.result); res(q.result||null); }; q.onerror=()=>res(null);}catch(e){res(null);} })); }
+  // голоса, выложенные на сайт (voices.json рядом с index.html)
+  function site(){
+    if(siteP) return siteP;
+    siteP = (location.protocol.startsWith('http') ? fetch('voices.json',{cache:'no-cache'}).then(r=>r.ok?r.json():null).catch(()=>null) : Promise.resolve(null))
+      .then(j=>{ const m=new Map(); if(j && j.voices) for(const [k,b64] of Object.entries(j.voices)) m.set(k,b64); return m; });
+    return siteP;
+  }
+  const siteCache=new Map();
+  async function fromSite(k){ if(siteCache.has(k)) return siteCache.get(k); const m=await site(); if(!m.has(k)) return null;
+    const v={blob:b64ToBlob(m.get(k)), start:0, end:null, gain:1, site:true}; siteCache.set(k,v); return v; }
+  async function get(k){ return (await local(k)) || (await fromSite(k)); }
   async function put(k,v){ mem.set(k,v); const d=await db(); if(!d) return; try{ d.transaction('v','readwrite').objectStore('v').put({blob:v.blob,start:v.start,end:v.end,gain:v.gain},k); }catch(e){} }
   async function del(k){ mem.delete(k); const d=await db(); if(!d) return; try{ d.transaction('v','readwrite').objectStore('v').delete(k); }catch(e){} }
-  async function keys(){ const d=await db(); if(!d) return [...mem.keys()]; return new Promise(res=>{ try{ const q=d.transaction('v').objectStore('v').getAllKeys(); q.onsuccess=()=>res(q.result); q.onerror=()=>res([...mem.keys()]); }catch(e){ res([...mem.keys()]); } }); }
-  // запись: до 5 с, обрезка тишины
-  let rec=null;
+  async function localKeys(){ const d=await db(); if(!d) return [...mem.keys()]; return new Promise(res=>{ try{ const q=d.transaction('v').objectStore('v').getAllKeys(); q.onsuccess=()=>res([...new Set([...q.result,...mem.keys()])]); q.onerror=()=>res([...mem.keys()]); }catch(e){ res([...mem.keys()]); } }); }
+  async function siteKeys(){ return [...(await site()).keys()]; }
+  // ---- запись: до 5 с
   async function record(onStop){
     const stream = await navigator.mediaDevices.getUserMedia({audio:true});
     const mr = new MediaRecorder(stream); const chunks=[];
     mr.ondataavailable=e=>{ if(e.data.size) chunks.push(e.data); };
-    mr.onstop=async ()=>{ stream.getTracks().forEach(t=>t.stop()); const blob=new Blob(chunks,{type:mr.mimeType||'audio/mp4'}); onStop(await analyse(blob)); };
-    mr.start(); rec=mr; setTimeout(()=>{ if(mr.state==='recording') mr.stop(); }, 5000);
+    mr.onstop=async ()=>{ stream.getTracks().forEach(t=>t.stop()); const raw=new Blob(chunks,{type:mr.mimeType||'audio/mp4'});
+      const wav = await toWav({blob:raw,start:0,end:null,gain:1}, true).catch(()=>null);
+      onStop(wav ? {blob:wav,start:0,end:null,gain:1} : {blob:raw,start:0,end:null,gain:1}); };
+    mr.start(); setTimeout(()=>{ if(mr.state==='recording') mr.stop(); }, 5000);
     return ()=>{ if(mr.state==='recording') mr.stop(); };
   }
-  async function analyse(blob){
-    const out={blob,start:0,end:null,gain:1};
-    try{ Audio_.init(); const buf=await Audio_.ctx.decodeAudioData(await blob.arrayBuffer()); const d=buf.getChannelData(0);
-      let peak=0; for(let i=0;i<d.length;i++) peak=Math.max(peak,Math.abs(d[i]));
-      const th=Math.max(0.02,peak*0.08); let a=0,b=d.length-1; while(a<d.length&&Math.abs(d[a])<th)a++; while(b>a&&Math.abs(d[b])<th)b--;
-      out.start=Math.max(0,a/buf.sampleRate-0.08); out.end=Math.min(buf.duration,b/buf.sampleRate+0.15); out.gain=peak>0? Math.min(4,0.8/peak):1;
-    }catch(e){}
-    return out;
+  // ---- перевод в WAV 16 кГц моно, с обрезкой тишины и выравниванием громкости
+  async function toWav(rec, trim){
+    Audio_.init(); const buf=await Audio_.ctx.decodeAudioData(await rec.blob.arrayBuffer());
+    const sr=16000, d0=buf.getChannelData(0);
+    let st=rec.start||0, en=rec.end||buf.duration, gain=rec.gain||1;
+    if (trim){ let peak=0; for(let i=0;i<d0.length;i++) peak=Math.max(peak,Math.abs(d0[i]));
+      const th=Math.max(0.02,peak*0.08); let a=0,b=d0.length-1; while(a<d0.length&&Math.abs(d0[a])<th)a++; while(b>a&&Math.abs(d0[b])<th)b--;
+      st=Math.max(0,a/buf.sampleRate-0.08); en=Math.min(buf.duration,b/buf.sampleRate+0.15); gain=peak>0?Math.min(4,0.8/peak):1; }
+    const n=Math.max(1,Math.floor((en-st)*sr)), out=new Int16Array(n), ratio=buf.sampleRate/sr, off=Math.floor(st*buf.sampleRate);
+    for(let i=0;i<n;i++){ const x=d0[Math.min(d0.length-1, off+Math.floor(i*ratio))]*gain; out[i]=Math.max(-1,Math.min(1,x))*32767; }
+    const hdr=new DataView(new ArrayBuffer(44)), w=(o,s)=>[...s].forEach((ch,i)=>hdr.setUint8(o+i,ch.charCodeAt(0)));
+    w(0,'RIFF'); hdr.setUint32(4,36+n*2,true); w(8,'WAVE'); w(12,'fmt '); hdr.setUint32(16,16,true); hdr.setUint16(20,1,true); hdr.setUint16(22,1,true);
+    hdr.setUint32(24,sr,true); hdr.setUint32(28,sr*2,true); hdr.setUint16(32,2,true); hdr.setUint16(34,16,true); w(36,'data'); hdr.setUint32(40,n*2,true);
+    return new Blob([hdr.buffer,out.buffer],{type:'audio/wav'});
   }
-  return { get, put, del, keys, record };
+  const blobToB64 = b => new Promise(res=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(',')[1]); r.readAsDataURL(b); });
+  function b64ToBlob(s){ const bin=atob(s), u=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i); return new Blob([u],{type:'audio/wav'}); }
+  // ---- экспорт всех записей этого устройства в один файл voices.json
+  async function exportFile(){
+    const out={app:'zaiki-kroliki', version:1, voices:{}};
+    for(const k of await localKeys()){ const v=await local(k); if(!v) continue;
+      try{ const wav = v.blob.type==='audio/wav' && !v.start && !v.end ? v.blob : await toWav(v,false); out.voices[k]=await blobToB64(wav); }catch(e){} }
+    return {count:Object.keys(out.voices).length, file:new File([JSON.stringify(out)], 'voices.json', {type:'application/json'})};
+  }
+  async function importFile(file){
+    const j=JSON.parse(await file.text()); if(!j || !j.voices) throw new Error('not voices');
+    let n=0; for(const [k,b64] of Object.entries(j.voices)){ await put(k,{blob:b64ToBlob(b64),start:0,end:null,gain:1}); n++; } return n;
+  }
+  return { get, put, del, local, localKeys, siteKeys, record, exportFile, importFile, warm:site };
 })();
 
 // ===== Игра =====
@@ -1500,6 +1538,7 @@ function onResize(){
 
 // ---------- Старт ----------
 measure();
+try{ Voices.warm(); }catch(e){}
 if (State.s.lockUntil > Date.now()) goNight(true); else showSplash();
 
 // ===== Родительский режим: замок из двух шагов и настройки =====
@@ -1531,12 +1570,12 @@ if (State.s.lockUntil > Date.now()) goNight(true); else showSplash();
   const saveRecNames = o => { try{ localStorage.setItem('zaiki-recnames', JSON.stringify(o)); }catch(e){} };
   async function openPanel(){
     const st=State.s; Audio_.init();
-    const keys=new Set(await Voices.keys()); const rn=recNames();
+    const keys=new Set(await Voices.localKeys()), skeys=new Set(await Voices.siteKeys()); const rn=recNames();
     const hist=st.history.slice().reverse().map(h=>`<li>уровень ${h.level}: ${h.t} с, промахов ${h.miss}, подсказок ${h.hints}</li>`).join('') || '<li>Раундов пока не было</li>';
     const sel=(id,opts,val)=>`<select id="${id}">${opts.map(([v,t])=>`<option value="${v}" ${String(v)===String(val)?'selected':''}>${t}</option>`).join('')}</select>`;
-    const row=(key,text,named)=>{ const has=keys.has(key), stale = has && named && rn[key] && rn[key]!==named;
-      return `<div class="vrow" data-key="${key}"><span class="vtext">${text}${stale?' <em>имя изменилось — перезапишите</em>':''}</span>
-        <button class="vrec">${has?'Перезаписать':'Записать'}</button><button class="vplay" ${has?'':'disabled'} aria-label="Прослушать">▶</button><button class="vdel" ${has?'':'disabled'} aria-label="Удалить">✕</button></div>`; };
+    const row=(key,text,named)=>{ const has=keys.has(key), onSite=!has && skeys.has(key), stale = has && named && rn[key] && rn[key]!==named;
+      return `<div class="vrow" data-key="${key}"><span class="vtext">${text}${stale?' <em>имя изменилось — перезапишите</em>':''}${onSite?' <small class="site">с сайта</small>':''}</span>
+        <button class="vrec">${has?'Перезаписать':'Записать'}</button><button class="vplay" ${has||onSite?'':'disabled'} aria-label="Прослушать">▶</button><button class="vdel" ${has?'':'disabled'} aria-label="Удалить">✕</button></div>`; };
     let voices=''; CHARS.forEach(c=>{ const nm=State.name(c), L=charLines(c,nm);
       voices+=`<details><summary>${nm}</summary>${row(c.id+'.start',L.start,nm)}${c.items.map(id=>row(itemKey(c.id,id), itemLine(id))).join('')}${row(c.id+'.reward',L.reward,nm)}</details>`; });
     voices+=`<details><summary>Общие фразы</summary>${Object.entries(COMMON_LINES).map(([k,t])=>row('common.'+k,t)).join('')}</details>`;
@@ -1550,7 +1589,11 @@ if (State.s.lockUntil > Date.now()) goNight(true); else showSplash();
       <section><h3>Звук</h3><label class="chk"><input type="checkbox" id="p-music" ${st.music?'checked':''}> Фоновая музыка</label>
         <label>Громкость <input type="range" id="p-vol" min="0" max="1" step="0.05" value="${st.volume}"></label>
         <label class="chk"><input type="checkbox" id="p-kid" ${st.kidPitch?'checked':''}> Детские голоса чуть выше</label></section>
-      <section><h3>Голоса</h3><p class="note" id="p-micnote">Запишите фразы своим голосом — кролики будут говорить ими. Каждая фраза до 5 секунд. Записи хранятся только на этом устройстве. На iPhone и iPad записывайте в приложении, добавленном на экран «Домой»: у него своё хранилище, отдельное от Safari.</p>${voices}</section>
+      <section><h3>Голоса</h3><p class="note" id="p-micnote">Запишите фразы своим голосом — кролики будут говорить ими. Каждая фраза до 5 секунд. Записи хранятся только на этом устройстве. На iPhone и iPad записывайте в приложении, добавленном на экран «Домой»: у него своё хранилище, отдельное от Safari.</p>${voices}
+        <h3>Голоса на другие устройства</h3>
+        <p class="note">Записи живут только на том устройстве, где сделаны. Чтобы ваш голос звучал везде, сохраните их в файл <b>voices.json</b> и загрузите его на сайт The Rabbits рядом с index.html — тогда голос будет на всех устройствах сразу. Или передайте файл на другое устройство (AirDrop, мессенджер) и нажмите там «Загрузить голоса из файла».</p>
+        <div class="vbtns"><button id="p-exp">Сохранить голоса в файл</button><button id="p-imp">Загрузить голоса из файла</button><input type="file" id="p-impf" accept=".json,application/json" hidden></div>
+        <p class="note" id="p-expnote"></p></section>
       <section><h3>Имена</h3><div class="names">${CHARS.map(c=>`<label>${c.name}<input data-id="${c.id}" value="${(st.names[c.id]||'').replace(/"/g,'&quot;')}" placeholder="${c.name}" maxlength="24"></label>`).join('')}</div></section>
       <section><h3>Экран</h3><button id="p-fs">Во весь экран</button>
         <p class="note">Совет для iPhone и iPad: откройте игру в Safari → «Поделиться» → «На экран Домой». Чтобы ребёнок не вышел из игры, включите «Гид-доступ»: Настройки → Универсальный доступ → Гид-доступ, затем трижды нажмите боковую кнопку.</p></section>
@@ -1568,7 +1611,24 @@ if (State.s.lockUntil > Date.now()) goNight(true); else showSplash();
     panel.querySelectorAll('.names input').forEach(inp=>inp.onchange=()=>{ const v=inp.value.trim(); if(v) st.names[inp.dataset.id]=v; else delete st.names[inp.dataset.id]; State.save(); Audio_.say('x', v||CHAR[inp.dataset.id].name); });
     P('#p-fs').onclick=()=>{ const d=document.documentElement; try{ (d.requestFullscreen||d.webkitRequestFullscreen).call(d).catch?.(()=>{}); }catch(e){} };
     P('#p-reset').onclick=()=>{ P('#p-reset-q').hidden=false; };
-    P('#p-reset-yes').onclick=()=>{ State.reset(); P('#p-reset-q').hidden=true; P('#p-reset').textContent='Сброшено'; };
+    P('#p-reset-yes').onclick=()=>{ State.reset(); carrots=0; renderCarrots(); P('#p-reset-q').hidden=true; P('#p-reset').textContent='Сброшено';
+      P('.hist').innerHTML='<li>Раундов пока не было</li>';
+      // сразу перерисовываем экран под настройками, чтобы собранные кролики исчезли
+      if (screen==='home') showHome(); else if (screen==='album' || screen==='photo') showAlbum(); };
+    const note=t=>{ P('#p-expnote').textContent=t; };
+    P('#p-exp').onclick=async ()=>{
+      note('Готовлю файл…');
+      try{ const {count,file}=await Voices.exportFile();
+        if(!count) return note('На этом устройстве пока нет записанных фраз.');
+        if (navigator.canShare && navigator.canShare({files:[file]})){ try{ await navigator.share({files:[file], title:'Голоса для «Зайки-кролики»'}); return note(`Готово: ${count} фраз в файле voices.json.`); }catch(e){ if(e && e.name==='AbortError') return note(''); } }
+        const url=URL.createObjectURL(file), a=document.createElement('a'); a.href=url; a.download='voices.json'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),5000);
+        note(`Файл voices.json с ${count} фразами сохранён в «Загрузки». Если он не появился, откройте игру по ссылке на сайте The Rabbits: в окне Claude сохранять файлы нельзя.`);
+      }catch(e){ note('Не получилось собрать файл. Попробуйте ещё раз.'); }
+    };
+    P('#p-imp').onclick=()=>P('#p-impf').click();
+    P('#p-impf').onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
+      try{ const n=await Voices.importFile(f); note(`Загружено фраз: ${n}. Закройте и снова откройте настройки, чтобы увидеть их в списке.`); }
+      catch(err){ note('Это не файл голосов. Нужен voices.json, сохранённый кнопкой «Сохранить голоса в файл».'); } e.target.value=''; };
     panel.querySelectorAll('.vrow').forEach(r=>{
       const key=r.dataset.key, bRec=r.querySelector('.vrec'), bPlay=r.querySelector('.vplay'), bDel=r.querySelector('.vdel');
       let stop=null;
@@ -1581,7 +1641,7 @@ if (State.s.lockUntil > Date.now()) goNight(true); else showSplash();
           P('#p-micnote').innerHTML='<strong>Микрофон здесь недоступен.</strong> Так бывает, если игра открыта внутри другой страницы (например, в окне Claude) или доступ к микрофону запрещён. Откройте игру по ссылке на сайте The Rabbits и разрешите микрофон. Пока фразы произносит синтезатор речи.'; }
       };
       bPlay.onclick=async ()=>{ const v=await Voices.get(key); if(v) Audio_.playBlob(v); };
-      bDel.onclick=async ()=>{ await Voices.del(key); bPlay.disabled=true; bDel.disabled=true; bRec.textContent='Записать'; };
+      bDel.onclick=async ()=>{ await Voices.del(key); bPlay.disabled=!skeys.has(key); bDel.disabled=true; bRec.textContent='Записать'; };
     });
   }
 })();
