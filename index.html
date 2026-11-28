@@ -994,14 +994,31 @@ function parseSong(s){
 // ===== Звук: эффекты, музыка, речь, записи голоса =====
 const Audio_ = (() => {
   let ctx=null, master, sfxG, musG, voxG, comp, musicOn=true, musicTimer=null, musicStep=0, musicMode='day', ducked=false;
+  // iPad/iPhone: чтобы музыка и звуки играли и в беззвучном режиме (как у видео и игр)
+  const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  let unmuteEl = null;
+  function playbackSession(){
+    try{ if (navigator.audioSession) navigator.audioSession.type = 'playback'; }catch(e){}
+    if (IOS && !navigator.audioSession && !unmuteEl){   // старые iPadOS: тихий звук через <audio> переключает режим
+      try{ const n=4410, b=new ArrayBuffer(44+n*2), v=new DataView(b), w=(o,t)=>[...t].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+        w(0,'RIFF'); v.setUint32(4,36+n*2,true); w(8,'WAVE'); w(12,'fmt '); v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+        v.setUint32(24,44100,true); v.setUint32(28,88200,true); v.setUint16(32,2,true); v.setUint16(34,16,true); w(36,'data'); v.setUint32(40,n*2,true);
+        unmuteEl = new Audio(URL.createObjectURL(new Blob([b],{type:'audio/wav'}))); unmuteEl.loop = true; unmuteEl.setAttribute('playsinline','');
+        unmuteEl.play().catch(()=>{}); }catch(e){} }
+    else if (unmuteEl && unmuteEl.paused) unmuteEl.play().catch(()=>{});
+  }
+  // оживить звук после сна/сворачивания (на iPad контекст «замирает»)
+  function wake(){ playbackSession(); if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(()=>{}); }
+  ['pointerdown','touchend','click','keydown'].forEach(ev => document.addEventListener(ev, wake, {capture:true, passive:true}));
   function init(){
-    if (ctx) { if (ctx.state==='suspended') ctx.resume().catch(()=>{}); return; }
+    playbackSession();
+    if (ctx) { wake(); return; }
     try{
       const AC = window.AudioContext||window.webkitAudioContext; ctx = new AC();
       comp = ctx.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=8; comp.connect(ctx.destination);
       master = ctx.createGain(); master.connect(comp);
       sfxG = ctx.createGain(); sfxG.gain.value=0.6; sfxG.connect(master);
-      musG = ctx.createGain(); musG.gain.value=0.22; musG.connect(master);
+      musG = ctx.createGain(); musG.gain.value=0.45; musG.connect(master);
       voxG = ctx.createGain(); voxG.gain.value=1.0; voxG.connect(master);
       const b=ctx.createBuffer(1,1,22050), s=ctx.createBufferSource(); s.buffer=b; s.connect(ctx.destination); s.start(0);
     }catch(e){ ctx=null; }
@@ -1126,7 +1143,7 @@ const Audio_ = (() => {
       const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
       src.loopStart = meta.pad; src.loopEnd = Math.min(buf.duration, meta.pad + meta.loop);
       src.connect(g); src.start(ctx.currentTime+0.05, meta.pad);
-      g.gain.cancelScheduledValues(ctx.currentTime); g.gain.setValueAtTime(0.0001,ctx.currentTime); g.gain.setTargetAtTime(1.0, ctx.currentTime+0.05, 0.4);
+      g.gain.cancelScheduledValues(ctx.currentTime); g.gain.setValueAtTime(0.0001,ctx.currentTime); g.gain.setTargetAtTime(1.3, ctx.currentTime+0.05, 0.4);
       song.src = src; return true;
     });
   }
@@ -1139,13 +1156,13 @@ const Audio_ = (() => {
     const s=SONGS[key], g=ctx.createGain(); g.gain.setValueAtTime(0.0001,ctx.currentTime); g.connect(musG);
     song = {key, s, p:parseSong(s), g, pos:0, t:ctx.currentTime+0.35};
     if(musicTimer) clearInterval(musicTimer); musicTimer=null;
-    const synthFallback = () => { if (!song || song.g!==g) return; g.gain.setTargetAtTime(1,ctx.currentTime+0.3,0.3); song.t=ctx.currentTime+0.35; musicTimer=setInterval(scheduleMusic, 250); scheduleMusic(); };
+    const synthFallback = () => { if (!song || song.g!==g) return; g.gain.setTargetAtTime(0.5,ctx.currentTime+0.3,0.3); song.t=ctx.currentTime+0.35; musicTimer=setInterval(scheduleMusic, 250); scheduleMusic(); };
     if (MUSIC_META[key]) startFile(key, g).catch(synthFallback); else synthFallback();
     prefetchAll();
   }
   function stopMusic(){ if(musicTimer) clearInterval(musicTimer); musicTimer=null; if(ctx){ fadeOut(song); } song=null; }
   function setMusic(on){ musicOn=on; if(!on) stopMusic(); else startMusic(musicMode); }
-  function duck(on){ if(!musG||!ctx) return; const t=ctx.currentTime; musG.gain.cancelScheduledValues(t); musG.gain.setTargetAtTime(on?0.07:0.22, t, 0.15); }
+  function duck(on){ if(!musG||!ctx) return; const t=ctx.currentTime; musG.gain.cancelScheduledValues(t); musG.gain.setTargetAtTime(on?0.14:0.45, t, 0.15); }
   // ----- речь
   let ruVoice=null;
   function pickVoice(){ try{ const vs=speechSynthesis.getVoices(); ruVoice = vs.find(v=>/^ru/i.test(v.lang) && /Milena|Katya|Yuri|Google/i.test(v.name)) || vs.find(v=>/^ru/i.test(v.lang)) || null; }catch(e){} }
@@ -1185,13 +1202,13 @@ const Audio_ = (() => {
       let ok=false;
       if(rec && my===gen) ok = await playBlob(rec, kid && State.s.kidPitch ? 1.15 : 1);
       if(!ok && my===gen) await synth(text, pitch ?? (kid?1.35:1.0));
-      duck(false);
+      duck(false); wake();
     }).finally(()=>{ pending--; });
     speaking = p.catch(()=>{}); return p;
   }
   // замолчать (смена экрана): очередь сбрасывается
   function hush(){ gen++; try{ speechSynthesis.cancel(); }catch(e){} try{ curSrc && curSrc.stop(); }catch(e){} curSrc=null; duck(false); }
-  return { get fileMusic(){ return !!(song&&song.src); }, get mode(){ return musicMode; }, init, sfx, startMusic, stopMusic, setMusic, setVolume, say, hush, playBlob, get ctx(){return ctx;} };
+  return { wake, get ctxState(){ return ctx && ctx.state; }, get fileMusic(){ return !!(song&&song.src); }, get mode(){ return musicMode; }, init, sfx, startMusic, stopMusic, setMusic, setVolume, say, hush, playBlob, get ctx(){return ctx;} };
 })();
 
 // ===== Записи голоса =====
@@ -1307,7 +1324,7 @@ setInterval(()=>{ if(sessEnd && !document.hidden && screen!=='night' && screen!=
 let hiddenAt=0;
 document.addEventListener('visibilitychange', ()=>{
   if (document.hidden){ hiddenAt=Date.now(); saveSession(); Audio_.stopMusic(); try{ speechSynthesis.cancel(); }catch(e){} }
-  else { if(sessEnd && hiddenAt) sessEnd += Date.now()-hiddenAt; hiddenAt=0; if(screen && screen!=='splash' && State.s.music) Audio_.startMusic(screen==='night'?'night':Audio_.mode); }
+  else { Audio_.wake(); if(sessEnd && hiddenAt) sessEnd += Date.now()-hiddenAt; hiddenAt=0; if(screen && screen!=='splash' && State.s.music) Audio_.startMusic(screen==='night'?'night':Audio_.mode); }
 });
 
 // ---------- Конфетти ----------
